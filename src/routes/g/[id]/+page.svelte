@@ -5,12 +5,18 @@
 	import { page } from '$app/state';
 	import SplitBackground from '$lib/SplitBackground.svelte';
 	import type { GameView } from '$lib/engine';
+	import { readBid } from '$lib/bid';
 
 	const id = page.params.id;
 	let v = $state<GameView | null>(null);
 	let notFound = $state(false);
 	let joinName = $state('');
-	let custom = $state('');
+	let custom = $state<string | number | null>('');
+	let bidBox = $state<HTMLDivElement>();
+	let err = $state('');
+	let rejects = $state(0); // bumped per complaint so a repeat of the same one replays its shake
+	let sending = $state(false);
+	let lastTurn = '';
 	let copied = $state(false);
 	let showBoard = $state(false);
 	let introDone = $state(false);
@@ -37,6 +43,14 @@
 			popTimer = setTimeout(() => (popup = null), 2600);
 		}
 		lastRounds = view.roundsPlayed;
+		// a typed amount and its complaint belong to one turn; never carry them into the next
+		const r = view.round;
+		const turn = [view.joined, view.status, view.roundsPlayed, r?.mode, r?.turnId, r?.currentBid, r?.youSealed].join();
+		if (turn !== lastTurn) {
+			custom = '';
+			err = '';
+		}
+		lastTurn = turn;
 		v = view;
 		deadlineAt = view.round?.msLeft != null ? Date.now() + view.round.msLeft : null;
 	}
@@ -59,13 +73,32 @@
 			/* transient — next tick retries */
 		}
 	}
+	function complain(msg: string) {
+		err = msg;
+		rejects++;
+	}
+	// one move at a time: a double tap must not land a second bid on the next item
 	async function send(body: Record<string, unknown>) {
-		const res = await fetch(`/api/game/${id}`, {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify(body)
-		});
-		if (res.ok) apply(await res.json());
+		if (sending) return;
+		sending = true;
+		err = '';
+		const turn = lastTurn;
+		try {
+			const res = await fetch(`/api/game/${id}`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify(body),
+				signal: AbortSignal.timeout(8000) // a dead phone connection can hang rather than fail
+			});
+			if (!res.ok) throw new Error(`${res.status}`);
+			apply(await res.json());
+			custom = '';
+		} catch {
+			// if a poll has already moved the game on, only the reply was lost, or it's too late to retry
+			if (lastTurn === turn) complain('That didn’t go through. Try again.');
+		} finally {
+			sending = false;
+		}
 	}
 
 	const join = () => {
@@ -81,15 +114,29 @@
 	const take = () => send({ op: 'take' });
 	const seal = (amount: number) => send({ op: 'seal', amount });
 
+	const motionOK = () =>
+		typeof matchMedia === 'undefined' || !matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+	// Shake the box itself rather than re-keying it: a {#key} would remount the input and drop
+	// the keyboard. Same moves as `.shake` in app.css.
+	function rejectBid(msg: string) {
+		complain(msg);
+		bidBox?.querySelector('input')?.focus();
+		if (motionOK())
+			bidBox?.animate(
+				[0, -6, 5, -3, 2, 0].map((x) => ({ transform: `translateX(${x}px)` })),
+				{ duration: 320, easing: 'ease-in-out' }
+			);
+	}
 	function bidCustom() {
-		const n = Math.floor(Number(custom));
-		if (Number.isFinite(n) && n > 0) raise(n);
-		custom = '';
+		const bid = readBid(custom, (v?.round?.currentBid ?? 0) + 1, me?.budget ?? 0);
+		if ('error' in bid) rejectBid(bid.error);
+		else raise(bid.amount);
 	}
 	function sealCustom() {
-		const n = Math.floor(Number(custom));
-		if (Number.isFinite(n) && n >= 0) seal(n);
-		custom = '';
+		const bid = readBid(custom, 0, me?.budget ?? 0);
+		if ('error' in bid) rejectBid(bid.error);
+		else seal(bid.amount);
 	}
 	async function copyLink() {
 		await navigator.clipboard.writeText(location.href);
@@ -118,6 +165,12 @@
 	});
 </script>
 
+{#snippet complaint()}
+	{#if err}
+		{#key rejects}<div role="alert" class="text-[13px] text-center shake" style="color:#ff5f4d">{err}</div>{/key}
+	{/if}
+{/snippet}
+
 <div class="relative min-h-screen text-white" style="background:#0a0a0c; font-family:'Archivo',sans-serif">
 	{#if v && v.status === 'active' && v.players.length >= 2}
 		<SplitBackground count={v.players.length} {colors} />
@@ -145,6 +198,7 @@
 				</div>
 				<input bind:value={joinName} maxlength="16" placeholder="your name"
 					class="w-full rounded-xl px-4 py-3 text-lg outline-none" style="background:#0e0e18;border:1px solid #23233a;font-style:italic;font-weight:700" />
+				{@render complaint()}
 				<button onclick={join} class="w-full py-4 rounded-xl active:scale-95 transition" style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic;font-size:18px">JOIN THE WAR</button>
 			</div>
 
@@ -175,6 +229,7 @@
 					{/each}
 				</div>
 				<button onclick={copyLink} class="w-full py-4 rounded-xl active:scale-95 transition" style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic">{copied ? 'COPIED ✓' : 'COPY INVITE LINK'}</button>
+				{@render complaint()}
 				{#if v.isHost && v.players.length >= 2}
 					<button onclick={startNow} class="w-full py-3 rounded-xl text-sm tracking-[0.2em] font-bold" style="background:rgba(255,255,255,.08)">START NOW ({v.players.length})</button>
 				{/if}
@@ -261,6 +316,8 @@
 
 			<!-- controls -->
 			<div class="pb-4 space-y-2">
+				<!-- on top, so the buttons underneath stay put when it appears -->
+				{@render complaint()}
 				{#if v.round.solo}
 					{#if v.round.yourTurn}
 						{#if v.round.mustTake}
@@ -280,15 +337,17 @@
 					{/if}
 				{:else if v.round.mode === 'live'}
 					{#if v.round.yourTurn}
-						<div class="grid grid-cols-3 gap-2">
+						<div class="grid grid-cols-4 gap-2">
 							{#each [1, 2] as inc}
 								<button onclick={() => raise(v!.round!.currentBid + inc)} disabled={v.round.currentBid + inc > (me?.budget ?? 0)}
 									class="press py-4 rounded-lg font-bold text-lg disabled:opacity-30" style="background:{me?.color ?? '#5b8cff'};color:#0b0b12;font-style:italic;font-weight:900">+${inc}</button>
 							{/each}
-							<div class="rounded-lg flex items-center overflow-hidden" style="border:2px solid {me?.color ?? '#5b8cff'}">
-								<input type="number" inputmode="numeric" bind:value={custom} placeholder="$" onkeydown={(e) => e.key === 'Enter' && bidCustom()}
+							<div bind:this={bidBox} class="rounded-lg flex items-center overflow-hidden" style="border:2px solid {me?.color ?? '#5b8cff'}">
+								<input type="number" inputmode="numeric" bind:value={custom} placeholder="$" aria-label="Your bid" onkeydown={(e) => e.key === 'Enter' && bidCustom()}
 									class="w-full bg-transparent text-center outline-none py-4 text-lg" style="font-style:italic;font-weight:900;color:{me?.color ?? '#5b8cff'}" />
 							</div>
+							<button onclick={bidCustom}
+								class="press py-4 rounded-lg font-bold text-lg {sending ? 'opacity-30' : ''}" style="background:{me?.color ?? '#5b8cff'};color:#0b0b12;font-style:italic;font-weight:900">BID</button>
 						</div>
 						{#if v.round.currentBid > 0}
 							<button onclick={pass} class="w-full py-3 rounded-lg text-sm tracking-[0.3em] font-bold text-white/60" style="background:rgba(255,255,255,.06)">PASS</button>
@@ -306,13 +365,13 @@
 					{:else if v.round.youSealed}
 						<div class="w-full py-4 rounded-xl text-center text-white/50 text-sm tracking-widest" style="background:rgba(255,255,255,.04)">LOCKED IN ✓ — {v.round.sealedCount}/{v.round.participantCount} sealed</div>
 					{:else}
-						<div class="flex items-center rounded-xl px-4" style="background:#0e0e18;border:1px solid #23233a">
+						<div bind:this={bidBox} class="flex items-center rounded-xl px-4" style="background:#0e0e18;border:1px solid #23233a">
 							<span class="text-white/30 text-2xl" style="font-style:italic;font-weight:900">$</span>
-							<input type="number" inputmode="numeric" bind:value={custom} placeholder="0" min="0" max={me?.budget} onkeydown={(e) => e.key === 'Enter' && sealCustom()}
+							<input type="number" inputmode="numeric" bind:value={custom} placeholder="your bid" min="0" max={me?.budget} aria-label="Your sealed bid" onkeydown={(e) => e.key === 'Enter' && sealCustom()}
 								class="w-full bg-transparent outline-none py-4 pl-2 text-2xl" style="font-style:italic;font-weight:900" />
 							<span class="text-[11px] text-white/30 whitespace-nowrap">of ${me?.budget}</span>
 						</div>
-						<button onclick={sealCustom} class="press w-full py-4 rounded-xl" style="background:{me?.color ?? '#5b8cff'};color:#0b0b12;font-weight:900;font-style:italic">LOCK IT IN</button>
+						<button onclick={sealCustom} class="press w-full py-4 rounded-xl {sending ? 'opacity-30' : ''}" style="background:{me?.color ?? '#5b8cff'};color:#0b0b12;font-weight:900;font-style:italic">LOCK IT IN</button>
 					{/if}
 				{/if}
 
