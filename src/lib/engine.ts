@@ -408,11 +408,17 @@ function record(s: GameState, result: Result) {
 }
 
 // ---- view ----------------------------------------------------------------
+// A player's stored id is their bw_pid cookie, the only credential in the app, so it must never
+// leave the server. Everyone, strangers included, gets public seat ids ('s0', 's1', …) instead.
 export function view(s: GameState, playerId: string, now: number) {
 	const me = byId(s, playerId) ?? null;
 	const r = s.round;
-	const pub = (p: Player) => ({
-		id: p.id, name: p.name, color: p.color, budget: p.budget, squad: p.squad,
+	const seat = (pid: string | null) => {
+		const i = s.players.findIndex((p) => p.id === pid);
+		return i < 0 ? null : `s${i}`;
+	};
+	const pub = (p: Player, i: number) => ({
+		id: `s${i}`, name: p.name, color: p.color, budget: p.budget, squad: p.squad,
 		done: !eligible(s, p), full: !hasSpot(s, p)
 	});
 	return {
@@ -421,7 +427,7 @@ export function view(s: GameState, playerId: string, now: number) {
 		rules: s.rules,
 		joined: !!me,
 		isHost: s.hostId === playerId,
-		youId: playerId,
+		youId: seat(playerId),
 		players: s.players.map(pub),
 		roundsPlayed: s.roundsPlayed,
 		round: r && {
@@ -430,9 +436,9 @@ export function view(s: GameState, playerId: string, now: number) {
 			solo: r.solo,
 			msLeft: r.deadline == null ? null : Math.max(0, r.deadline - now),
 			currentBid: r.currentBid,
-			leaderId: r.leaderId,
+			leaderId: seat(r.leaderId),
 			leaderName: r.leaderId ? byId(s, r.leaderId)!.name : null,
-			turnId: r.turnId,
+			turnId: seat(r.turnId),
 			yourTurn: r.turnId === playerId,
 			mustTake: r.solo && r.turnId === playerId && mustTake(s, playerId),
 			canBid: !!me && participants(s).some((p) => p.id === playerId),
@@ -442,6 +448,7 @@ export function view(s: GameState, playerId: string, now: number) {
 		},
 		lastResult: s.lastResult && {
 			...s.lastResult,
+			winnerId: seat(s.lastResult.winnerId),
 			winnerName: s.lastResult.winnerId ? (byId(s, s.lastResult.winnerId)?.name ?? null) : null
 		},
 		log: s.log.slice(-10)

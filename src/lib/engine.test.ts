@@ -204,6 +204,56 @@ test('view exposes every squad (draft board) and never leaks sealed amounts', ()
 	assert.equal(JSON.stringify(v).includes('"sealed"'), false);
 });
 
+// A player id is the bw_pid cookie, the only credential there is. Printing one hands over the player.
+test('view never contains a player id, whoever asks and whatever the state', () => {
+	const live = mk({}, 3);
+	act(live, 'p0', { type: 'raise', amount: 2 }, 0);
+	assert.equal(R(live).leaderId, 'p0');
+
+	const silent = mk({ mode: 'silent' }, 3);
+	act(silent, 'p0', { type: 'seal', amount: 7 }, 0);
+
+	const solo = mk({ budget: 5 });
+	act(solo, 'p0', { type: 'raise', amount: 1 }, 0);
+	act(solo, 'p1', { type: 'raise', amount: 5 }, 0);
+	assert.equal(R(solo).solo, true);
+	assert.equal(solo.lastResult?.winnerId, 'p1');
+
+	const over = mk({ rounds: 1 });
+	act(over, 'p0', { type: 'raise', amount: 20 }, 0);
+	assert.equal(over.status, 'over');
+
+	const lobby = mk();
+	lobby.status = 'lobby';
+	lobby.round = null;
+
+	for (const [state, s] of Object.entries({ lobby, live, silent, solo, over })) {
+		for (const caller of ['p0', 'p1', 'ghost']) {
+			const out = JSON.stringify(view(s, caller, 0));
+			for (const pid of [...s.players.map((p) => p.id), 'ghost'])
+				assert.equal(out.includes(pid), false, `${state}: ${caller} was sent ${pid}`);
+		}
+	}
+});
+
+test('view seat ids still say who you are, who leads, whose turn it is and who won', () => {
+	const s = mk({}, 3);
+	act(s, 'p0', { type: 'raise', amount: 20 }, 0); // all-in: p0 wins A, p1 opens B
+	act(s, 'p1', { type: 'raise', amount: 3 }, 0);
+	const v = view(s, 'p2', 0);
+	const name = (id: string | null | undefined) => v.players.find((p) => p.id === id)?.name;
+	assert.equal(new Set(v.players.map((p) => p.id)).size, 3);
+	assert.equal(name(v.youId), 'P2');
+	assert.equal(name(v.round?.leaderId), 'P1');
+	assert.equal(name(v.round?.turnId), 'P2');
+	assert.equal(name(v.lastResult?.winnerId), 'P0');
+	assert.equal(v.round?.yourTurn, true);
+
+	const stranger = view(s, 'ghost', 0);
+	assert.equal(stranger.youId, null);
+	assert.equal(stranger.joined, false);
+});
+
 test('fixed draft, last player with an open spot cannot throw the item away', () => {
 	// p1 fills up (spots = 2); p0 is then the only player who still needs anyone.
 	const s = mk({ spots: 2 }, 2);
