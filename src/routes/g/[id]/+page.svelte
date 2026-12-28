@@ -372,6 +372,9 @@
 							<span class="text-[11px] text-white/30 whitespace-nowrap">of ${me?.budget}</span>
 						</div>
 						<button onclick={sealCustom} class="press w-full py-4 rounded-xl {sending ? 'opacity-30' : ''}" style="background:{me?.color ?? '#5b8cff'};color:#0b0b12;font-weight:900;font-style:italic">LOCK IT IN</button>
+						{#if v.round.currentBid > 0}
+							<div class="text-center text-[11px] text-white/40 tracking-widest">tied at ${v.round.currentBid} — anything lower is a pass</div>
+						{/if}
 					{/if}
 				{/if}
 

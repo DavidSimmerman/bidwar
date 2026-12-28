@@ -3,6 +3,8 @@
 // Round model (per confirmed design):
 //  • Eligible to bid = budget ≥ $1 AND an open squad spot.
 //  • ≥2 eligible → auction (live or silent). Opener (rotates) must bid ≥$1; others may pass.
+//    A sealed tie holds its price: unless the rule is to toss the item, one of the tied players
+//    gets it for the tied amount or more. In a rebid, sealing less than the tie is a pass.
 //  • Exactly 1 eligible → SOLO: they Take-for-$1 or Pass → item dealt round-robin to a needer.
 //    Exception: if nobody else needs anyone and their own squad is short (fixed size), passing
 //    would bin the item and strand them under quota — so they must take it.
@@ -43,7 +45,7 @@ export interface Round {
 	deadline: number | null;
 	solo: boolean; // single eligible bidder deciding take/pass
 	only: string[] | null; // participant restriction (tie-break among tied players)
-	// live
+	// live, or the tied amount while a tie is being broken
 	currentBid: number;
 	leaderId: string | null;
 	turnId: string | null;
@@ -247,6 +249,11 @@ function passLive(s: GameState, pid: string, now: number, auto: boolean) {
 // Next contender after `fromId`; if only the leader remains, they win.
 function advanceLive(s: GameState, fromId: string, now: number) {
 	const r = s.round!;
+	if (r.only && !r.leaderId) {
+		// nobody has topped the tie: with one tied player left, or none left who can go higher, it's settled
+		const left = r.only.filter((id) => !r.passed.includes(id));
+		if (left.length === 1 || !left.some((id) => byId(s, id)!.budget > r.currentBid)) return settleTie(s, left, now);
+	}
 	const seats = s.players.map((p) => p.id);
 	const start = seats.indexOf(fromId);
 	let next: string | null = null;
@@ -291,6 +298,11 @@ function resolveSilent(s: GameState, now: number) {
 	const r = s.round!;
 	const bids = participants(s).map((p) => ({ id: p.id, bid: r.sealed[p.id] ?? 0 }));
 	const max = Math.max(0, ...bids.map((b) => b.bid));
+	if (r.only && max < r.currentBid) {
+		// a rebid nobody matched the tied price in: it stands, and sealing less than it was a pass
+		const left = r.only.filter((id) => !(id in r.sealed));
+		return settleTie(s, left, now);
+	}
 	if (max <= 0) return unsold(s, r.item, now);
 	const top = bids.filter((b) => b.bid === max).map((b) => b.id);
 	if (top.length === 1) {
@@ -305,6 +317,9 @@ function applyTie(s: GameState, tied: string[], amount: number, now: number) {
 	s.log.push(`Tie at $${amount} (${tied.map((id) => byId(s, id)!.name).join(', ')})`);
 	let rule = s.rules.tie;
 	if (rule === 'rebid' && r.tieCount >= 3) rule = 'random'; // cap so a stubborn tie can't loop forever
+	const canRaise = tied.filter((id) => byId(s, id)!.budget > amount);
+	if (rule === 'live' && canRaise.length === 0) rule = 'random'; // all-in: there is nothing left to bid
+	r.currentBid = amount;
 
 	if (rule === 'rebid') {
 		r.tieCount++;
@@ -315,19 +330,27 @@ function applyTie(s: GameState, tied: string[], amount: number, now: number) {
 	} else if (rule === 'live') {
 		r.mode = 'live';
 		r.only = tied;
-		r.currentBid = amount;
 		r.leaderId = null;
 		r.passed = [];
 		r.sealed = {};
-		r.turnId = tied[s.roundsPlayed % tied.length];
+		r.turnId = canRaise[s.roundsPlayed % canRaise.length];
 		r.deadline = deadlineFrom(s, now);
 		s.log.push(`Tie → live from $${amount}`);
 	} else if (rule === 'random') {
-		const w = byId(s, tied[Math.floor(Math.random() * tied.length)])!; // genuine coin flip
-		award(s, w.id, r.item, amount, `Coin flip → ${w.name} takes ${r.item}`, now);
+		settleTie(s, tied, now);
 	} else {
 		toss(s, r.item, `Tie → ${r.item} tossed`, now);
 	}
+}
+
+// The tie-break is over with no higher bid: sell to one of `ids` at the tied amount.
+// If every tied player backed out, `ids` is empty and it's between all of them again.
+function settleTie(s: GameState, ids: string[], now: number) {
+	const r = s.round!;
+	if (ids.length === 0) ids = r.only!;
+	const w = byId(s, ids[Math.floor(Math.random() * ids.length)])!; // genuine coin flip
+	const note = ids.length > 1 ? `Coin flip → ${w.name} takes ${r.item}` : `${w.name} won ${r.item} for $${r.currentBid}`;
+	award(s, w.id, r.item, r.currentBid, note, now);
 }
 
 function soloTake(s: GameState, pid: string, now: number) {
