@@ -96,16 +96,168 @@ test('silent tie → live converts the round and raises the floor', () => {
 	assert.equal(R(s).turnId, 'p0');
 });
 
-test('tie → live never deadlocks when the floor equals a budget (item is dealt on)', () => {
-	const s = mk({ mode: 'silent', tie: 'live', budget: 5 });
-	act(s, 'p0', { type: 'seal', amount: 5 }, 0); // both all-in, tie at 5
-	act(s, 'p1', { type: 'seal', amount: 5 }, 0);
-	assert.equal(R(s).mode, 'live');
-	assert.equal(R(s).currentBid, 5); // neither can bid ABOVE 5 (both have exactly $5)
-	act(s, 'p0', { type: 'pass' }, 0); // p0 can't top; p1 can't either → resolves, no deadlock
-	assert.ok(['p0', 'p1'].includes(s.lastResult?.winnerId ?? '')); // dealt to a needer, never "no sale"
-	assert.equal(s.lastResult?.price, 0);
+// Ann and Bob tie and Cat bids less. Whoever ends up with the item, it must be Ann or Bob, for the tied price.
+function tied(over: Partial<Rules>, amount: number, n = 3) {
+	const s = mk({ mode: 'silent', ...over }, n);
+	act(s, 'p0', { type: 'seal', amount }, 0);
+	act(s, 'p1', { type: 'seal', amount }, 0);
+	for (let i = 2; i < n; i++) act(s, `p${i}`, { type: 'seal', amount: 2 }, 0);
+	return s;
+}
+function soldAtTie(s: ReturnType<typeof mk>, winners: string[], price: number) {
+	const id = s.lastResult?.winnerId ?? '';
+	assert.ok(winners.includes(id), `${id || 'nobody'} won, expected one of ${winners}`);
+	assert.equal(s.lastResult?.item, 'A');
+	assert.equal(s.lastResult?.price, price);
+	const w = s.players.find((p) => p.id === id)!;
+	assert.equal(w.budget, s.rules.budget - price);
+	assert.deepEqual(w.squad, [{ item: 'A', price }]);
+	assert.equal(s.roundsPlayed, 1);
 	assert.equal(R(s).item, 'B');
+}
+
+test('all-in tie → live: nobody can go higher, so it is a coin flip at the tied price', (t) => {
+	for (const n of [2, 3, 4])
+		for (const [roll, winner] of [[0, 'p0'], [0.99, 'p1']] as const) {
+			t.mock.method(Math, 'random', () => roll);
+			soldAtTie(tied({ tie: 'live' }, 20, n), [winner], 20); // no dead turn first
+		}
+});
+
+test('tie → live: everyone passes → the last tied player in gets it at the tied price', () => {
+	const s = tied({ tie: 'live' }, 6);
+	act(s, 'p0', { type: 'pass' }, 0);
+	act(s, 'p1', { type: 'pass' }, 0);
+	soldAtTie(s, ['p1'], 6);
+});
+
+test('tie → live: the clock runs out on everyone → still a tied player at the tied price', () => {
+	const s = tied({ tie: 'live', timerMs: 10_000 }, 6);
+	resolveExpired(s, 20_000);
+	resolveExpired(s, 25_000);
+	soldAtTie(s, ['p1'], 6);
+});
+
+test('tie → live: the turn goes to someone who can raise; passing leaves it to the rest', (t) => {
+	const start = () => {
+		const s = mk({ mode: 'silent', tie: 'live' }, 3);
+		s.players[2].budget = 30; // only p2 has more than the others' all-in
+		for (const id of ['p0', 'p1', 'p2']) act(s, id, { type: 'seal', amount: 20 }, 0);
+		assert.equal(R(s).turnId, 'p2');
+		return s;
+	};
+	const raised = start();
+	act(raised, 'p2', { type: 'raise', amount: 21 }, 0);
+	assert.equal(raised.lastResult?.winnerId, 'p2');
+	assert.equal(raised.lastResult?.price, 21);
+
+	for (const [roll, winner] of [[0, 'p0'], [0.99, 'p1']] as const) {
+		t.mock.method(Math, 'random', () => roll);
+		const passed = start();
+		act(passed, 'p2', { type: 'pass' }, 0);
+		soldAtTie(passed, [winner], 20);
+	}
+});
+
+test('tie → live: raising over the tie still works as a normal auction', () => {
+	const s = tied({ tie: 'live' }, 6);
+	act(s, 'p0', { type: 'raise', amount: 7 }, 0);
+	assert.equal(R(s).turnId, 'p1');
+	act(s, 'p1', { type: 'pass' }, 0);
+	soldAtTie(s, ['p0'], 7);
+});
+
+test('tie → rebid: the clock runs out with no new bids → a tied player at the tied price', (t) => {
+	for (const [roll, winner] of [[0, 'p0'], [0.99, 'p1']] as const) {
+		t.mock.method(Math, 'random', () => roll);
+		const s = tied({ tie: 'rebid', timerMs: 10_000 }, 7);
+		assert.equal(R(s).tieCount, 1);
+		resolveExpired(s, 20_000);
+		soldAtTie(s, [winner], 7);
+	}
+});
+
+test('tie → rebid: sealing $0 is a pass, so the other tied player gets it', () => {
+	const s = tied({ tie: 'rebid', timerMs: 10_000 }, 7);
+	act(s, 'p0', { type: 'seal', amount: 0 }, 0);
+	resolveExpired(s, 20_000);
+	soldAtTie(s, ['p1'], 7);
+
+	const both = tied({ tie: 'rebid' }, 7);
+	act(both, 'p0', { type: 'seal', amount: 0 }, 0);
+	act(both, 'p1', { type: 'seal', amount: 0 }, 0);
+	soldAtTie(both, ['p0', 'p1'], 7);
+});
+
+test('tie → rebid: a lower new bid is a pass, never a cheaper win', (t) => {
+	const low = tied({ tie: 'rebid', timerMs: 10_000 }, 7);
+	act(low, 'p0', { type: 'seal', amount: 1 }, 0);
+	resolveExpired(low, 20_000);
+	soldAtTie(low, ['p1'], 7);
+
+	const lowAndZero = tied({ tie: 'rebid' }, 7);
+	act(lowAndZero, 'p0', { type: 'seal', amount: 1 }, 0);
+	act(lowAndZero, 'p1', { type: 'seal', amount: 0 }, 0);
+	soldAtTie(lowAndZero, ['p0', 'p1'], 7);
+
+	for (const [roll, winner] of [[0, 'p0'], [0.99, 'p1']] as const) {
+		t.mock.method(Math, 'random', () => roll);
+		const bothLow = tied({ tie: 'rebid' }, 7);
+		act(bothLow, 'p0', { type: 'seal', amount: 3 }, 0);
+		act(bothLow, 'p1', { type: 'seal', amount: 3 }, 0); // must not re-tie at $3
+		soldAtTie(bothLow, [winner], 7);
+	}
+});
+
+test('tie → rebid: holding the tied price beats dropping below it, and going higher beats holding', () => {
+	const held = tied({ tie: 'rebid' }, 7);
+	act(held, 'p0', { type: 'seal', amount: 7 }, 0);
+	act(held, 'p1', { type: 'seal', amount: 6 }, 0);
+	soldAtTie(held, ['p0'], 7);
+
+	const higher = tied({ tie: 'rebid' }, 7);
+	act(higher, 'p0', { type: 'seal', amount: 7 }, 0);
+	act(higher, 'p1', { type: 'seal', amount: 9 }, 0);
+	soldAtTie(higher, ['p1'], 9);
+
+	const again = tied({ tie: 'rebid' }, 7);
+	act(again, 'p0', { type: 'seal', amount: 9 }, 0);
+	act(again, 'p1', { type: 'seal', amount: 9 }, 0); // the tie moves up to $9 and holds there
+	act(again, 'p0', { type: 'seal', amount: 8 }, 0);
+	act(again, 'p1', { type: 'seal', amount: 8 }, 0);
+	soldAtTie(again, ['p0', 'p1'], 9);
+});
+
+test('however a tie is broken, a tied player pays at least the tied amount', () => {
+	let seed = 1; // fixed seed, so a failure repeats
+	const rnd = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+	let ties = 0;
+	for (let g = 0; g < 4000; g++) {
+		const n = 2 + rnd(3);
+		const s = mk({ mode: 'silent', tie: (['rebid', 'live', 'random'] as const)[rnd(3)], timerMs: 1000 }, n);
+		for (const p of s.players) p.budget = 5 + rnd(4);
+		const budgets = s.players.map((p) => p.budget);
+		const first = budgets.map((b) => rnd(b + 1));
+		const top = Math.max(...first);
+		const tiedIds = s.players.filter((_, i) => first[i] === top).map((p) => p.id);
+		first.forEach((amount, i) => act(s, `p${i}`, { type: 'seal', amount }, 0));
+		if (top === 0 || tiedIds.length < 2) continue;
+		ties++;
+		for (let now = 0, moves = 0; s.roundsPlayed === 0; moves++) {
+			assert.ok(moves < 500, 'tie-break never ended');
+			const id = `p${rnd(n)}`;
+			const roll = rnd(4);
+			if (roll === 0) resolveExpired(s, (now += 1001));
+			else if (roll === 1) act(s, id, { type: 'pass' }, now);
+			else act(s, id, { type: R(s).mode === 'live' ? 'raise' : 'seal', amount: rnd(10) }, now);
+		}
+		const { winnerId, price } = s.lastResult!;
+		const what = `game ${g} (${s.rules.tie}), tie at $${top}: ${s.log.join(' / ')}`;
+		assert.ok(tiedIds.includes(winnerId ?? ''), what);
+		assert.ok(price >= top, what);
+		assert.equal(s.players.find((p) => p.id === winnerId)!.budget, budgets[Number(winnerId!.slice(1))] - price, what);
+	}
+	assert.ok(ties > 500, `only ${ties} ties were played`);
 });
 
 test('tie → random picks one of the tied players at the tie price', () => {
