@@ -341,8 +341,13 @@
 	<!-- draft board sheet -->
 	{#if showBoard}{#if v}
 		<button class="fixed inset-0 z-40" style="background:rgba(0,0,0,.55)" aria-label="close" onclick={() => (showBoard = false)}></button>
-		<div class="fixed inset-x-0 bottom-0 z-50 mx-auto max-w-[440px] rounded-t-2xl p-4 space-y-2" style="background:#0b0b12;border-top:1px solid #23233a">
-			<div class="text-[11px] tracking-[0.3em] text-white/40 pb-1">DRAFT BOARD</div>
+		<!-- capped short of the full height, so there's always backdrop left above it to tap -->
+		<div class="smash-in fixed inset-x-0 bottom-0 z-50 mx-auto max-w-[440px] sm:max-w-3xl max-h-[85dvh] overflow-x-hidden overflow-y-auto overscroll-contain rounded-t-2xl px-4 pb-[max(1rem,env(safe-area-inset-bottom))]" style="background:#0b0b12;border-top:1px solid #23233a">
+			<div class="sticky top-0 z-10 -mx-4 px-4 py-2 flex items-center justify-between" style="background:#0b0b12">
+				<span class="text-[11px] tracking-[0.3em] text-white/60">DRAFT BOARD</span>
+				<button onclick={() => (showBoard = false)} class="press min-h-11 px-4 rounded-lg text-[11px] tracking-[0.25em] font-bold text-white/70" style="background:rgba(255,255,255,.08)">CLOSE</button>
+			</div>
+			<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
 			{#each v.players as p}
 				<div class="rounded-xl px-3 py-2" style="background:#0e0e18;border:1px solid #23233a">
 					<div class="flex justify-between"><span style="font-style:italic;font-weight:900;color:{p.color}">{p.name}</span><span class="text-[11px] text-white/40">${p.budget} · {p.squad.length}{v.rules.spots != null ? `/${v.rules.spots}` : ''}</span></div>
@@ -350,7 +355,7 @@
 						{#each p.squad as s, i}
 							<li class="smash-left flex items-baseline gap-2 text-[14px]" style="animation-delay:{i * 0.035}s">
 								<span class="tabular-nums w-4 shrink-0 text-[13px] font-bold text-white">{i + 1}</span>
-								<span class="flex-1" style="color:{p.color}">{s.item}</span>
+								<span class="flex-1 min-w-0 wrap-break-word" style="color:{p.color}">{s.item}</span>
 								<span class="tabular-nums shrink-0 text-[11px] text-white/40">${s.price}</span>
 							</li>
 						{/each}
@@ -368,6 +373,7 @@
 					</ol>
 				</div>
 			{/each}
+			</div>
 		</div>
 	{/if}{/if}
 </div>
