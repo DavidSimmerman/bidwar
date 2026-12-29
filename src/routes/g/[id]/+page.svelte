@@ -6,11 +6,13 @@
 	import SplitBackground from '$lib/SplitBackground.svelte';
 	import type { GameView } from '$lib/engine';
 	import { readBid } from '$lib/bid';
+	import { shake } from '$lib/shake';
 
 	const id = page.params.id;
 	let v = $state<GameView | null>(null);
 	let notFound = $state(false);
 	let joinName = $state('');
+	let nameBox = $state<HTMLInputElement>();
 	let custom = $state<string | number | null>('');
 	let bidBox = $state<HTMLDivElement>();
 	let err = $state('');
@@ -105,8 +107,13 @@
 		// Joining from an invite link is the other place you name yourself, so remember it
 		// here too — otherwise the home page keeps asking. Same 16-char cap as NameGate.
 		const n = joinName.trim().slice(0, 16);
-		if (n) localStorage.setItem('bw_name', n);
-		return send({ op: 'join', name: n || 'Player' });
+		if (!n) {
+			complain('Type your name first');
+			nameBox?.focus();
+			return shake(nameBox);
+		}
+		localStorage.setItem('bw_name', n);
+		return send({ op: 'join', name: n });
 	};
 	const startNow = () => send({ op: 'start' });
 	const raise = (amount: number) => send({ op: 'raise', amount });
@@ -114,19 +121,10 @@
 	const take = () => send({ op: 'take' });
 	const seal = (amount: number) => send({ op: 'seal', amount });
 
-	const motionOK = () =>
-		typeof matchMedia === 'undefined' || !matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-	// Shake the box itself rather than re-keying it: a {#key} would remount the input and drop
-	// the keyboard. Same moves as `.shake` in app.css.
 	function rejectBid(msg: string) {
 		complain(msg);
 		bidBox?.querySelector('input')?.focus();
-		if (motionOK())
-			bidBox?.animate(
-				[0, -6, 5, -3, 2, 0].map((x) => ({ transform: `translateX(${x}px)` })),
-				{ duration: 320, easing: 'ease-in-out' }
-			);
+		shake(bidBox);
 	}
 	function bidCustom() {
 		const bid = readBid(custom, (v?.round?.currentBid ?? 0) + 1, me?.budget ?? 0);
@@ -212,10 +210,13 @@
 				<div class="text-center text-sm text-white/50">
 					{v.rules.pool} · {v.rules.players} players · ${v.rules.budget} each · {v.rules.mode}
 				</div>
-				<input bind:value={joinName} maxlength="16" placeholder="your name"
-					class="w-full rounded-xl px-4 py-3 text-lg outline-none" style="background:#0e0e18;border:1px solid #23233a;font-style:italic;font-weight:700" />
-				{@render complaint()}
-				<button onclick={join} class="w-full py-4 rounded-xl active:scale-95 transition" style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic;font-size:18px">JOIN THE WAR</button>
+				<form onsubmit={(e) => (e.preventDefault(), join())} class="flex flex-col gap-1.5">
+					<input bind:this={nameBox} bind:value={joinName} maxlength="16" placeholder="your name" aria-label="Your name" enterkeyhint="go"
+						class="w-full rounded-xl px-4 py-3 text-lg outline-none" style="background:#0e0e18;border:1px solid #23233a;font-style:italic;font-weight:700" />
+					<!-- its line is always there, so nothing jumps when it fills -->
+					<div class="h-5">{@render complaint()}</div>
+					<button class="w-full py-4 rounded-xl active:scale-95 transition" style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic;font-size:18px">JOIN THE WAR</button>
+				</form>
 			</div>
 
 		{:else if !v.joined && v.status !== 'over'}
