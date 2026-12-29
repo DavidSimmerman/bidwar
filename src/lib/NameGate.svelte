@@ -1,12 +1,15 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { shake } from './shake';
 
 	// Asks for a display name once per browser, then remembers it.
 	// Native <dialog> → Esc, focus trap, backdrop and inertness for free.
 	let { name = $bindable(''), open = $bindable(false) } = $props();
 
 	let dlg = $state<HTMLDialogElement>();
+	let box = $state<HTMLInputElement>();
 	let entry = $state('');
+	let rejects = $state(0); // empty tries since it opened; each one replays the complaint's shake
 
 	onMount(() => {
 		name = localStorage.getItem('bw_name') ?? '';
@@ -16,13 +19,18 @@
 	$effect(() => {
 		if (open) {
 			entry = name;
+			rejects = 0;
 			dlg?.showModal();
 		} else dlg?.close();
 	});
 
 	function save() {
 		const v = entry.trim().slice(0, 16);
-		if (!v) return;
+		if (!v) {
+			rejects++;
+			box?.focus();
+			return shake(box);
+		}
 		name = v;
 		localStorage.setItem('bw_name', v);
 		open = false;
@@ -35,22 +43,30 @@
 		<div style="font-style:italic;font-weight:900;font-size:36px" class="mb-3">BID WAR</div>
 	</div>
 	<div class="text-sm text-white/50 text-center mb-3">What should we call you?</div>
-	<!-- svelte-ignore a11y_autofocus -->
-	<input
-		bind:value={entry}
-		maxlength="16"
-		autofocus
-		placeholder="your name"
-		aria-label="Your name"
-		onkeydown={(e) => e.key === 'Enter' && save()}
-		class="w-full rounded-xl px-4 py-3 text-lg text-center outline-none"
-		style="background:#0e0e18;border:1px solid #23233a;color:#fff;font-style:italic;font-weight:900"
-	/>
-	<button
-		onclick={save}
-		class="w-full mt-3 py-3 rounded-xl active:scale-95 transition"
-		style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic">LET'S GO</button
-	>
+	<form onsubmit={(e) => (e.preventDefault(), save())}>
+		<!-- svelte-ignore a11y_autofocus -->
+		<input
+			bind:this={box}
+			bind:value={entry}
+			maxlength="16"
+			autofocus
+			placeholder="your name"
+			aria-label="Your name"
+			enterkeyhint="go"
+			class="w-full rounded-xl px-4 py-3 text-lg text-center outline-none"
+			style="background:#0e0e18;border:1px solid #23233a;color:#fff;font-style:italic;font-weight:900"
+		/>
+		<!-- its line is always there, so nothing jumps when it fills -->
+		<div class="h-5 my-1.5">
+			{#if rejects}
+				{#key rejects}<div role="alert" class="text-[13px] text-center shake" style="color:#ff5f4d">Type your name first</div>{/key}
+			{/if}
+		</div>
+		<button
+			class="w-full py-3 rounded-xl active:scale-95 transition"
+			style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic">LET'S GO</button
+		>
+	</form>
 </dialog>
 
 <style>

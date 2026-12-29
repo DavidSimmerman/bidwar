@@ -1,7 +1,8 @@
 // Run: node --test src/lib/board.test.ts
 // Opens the real game page in a real browser and measures the draft board, because the way
 // this breaks (a sheet taller than the screen) only shows up once something lays it out.
-// Also checks what a finished game's link shows, and that sharing a link always says how it went.
+// Also checks what a finished game's link shows, that sharing a link always says how it went, and
+// that both places you name yourself take Enter and refuse an empty name out loud.
 //
 // No database: the db module is swapped for one in-memory game. The browser is not one of
 // this repo's dependencies, so the test skips, saying so, on a machine that hasn't got one.
@@ -55,6 +56,7 @@ before(async () => {
 			enforce: 'pre',
 			load: (id) => id.endsWith('/src/lib/server/db.ts')
 				? `export const initDb = async () => {};
+				   export const listDrafts = async () => [];
 				   export const withGame = async (id, fn) => (fn(globalThis.boardGame), globalThis.boardGame);`
 				: undefined
 		}]
@@ -262,3 +264,72 @@ test('COPY INVITE LINK says when copying is refused', { skip }, async () => {
 	assert.equal(await page.getByText(`${url}g/board`).count(), 1);
 	await context.close();
 });
+
+/** Refused: says why, shakes the box (unless motion is off) and leaves you in it, every time.
+ *  Nothing else moves, so the button is still under your thumb. */
+async function refusesEmptyName(page: any, press: () => Promise<void>, shakes: boolean) {
+	const box = page.getByLabel('Your name');
+	const button = page.getByRole('button', { name: /JOIN THE WAR|LET'S GO/ });
+	const top = () => button.evaluate((el: any) => { // offsets, so a press or an entrance doesn't count
+		let y = 0;
+		for (; el; el = el.offsetParent) y += el.offsetTop;
+		return y;
+	});
+	const was = await top();
+	await box.evaluate((el: any) => {
+		(window as any).shakes = 0;
+		const animate = el.animate;
+		el.animate = function (...a: unknown[]) { (window as any).shakes++; return animate.apply(this, a); };
+	});
+	for (const [n, typed] of ['', '   '].entries()) {
+		await box.fill(typed);
+		await press();
+		await page.getByRole('alert').filter({ hasText: 'Type your name first' }).waitFor({ timeout: 2000 });
+		assert.equal(await box.evaluate((el: Element) => el === document.activeElement), true, 'the box has focus');
+		assert.equal(await page.evaluate('shakes'), shakes ? n + 1 : 0, 'shakes once per refusal');
+		assert.equal(await top(), was, 'the button stayed where it was');
+	}
+	assert.equal(await page.evaluate("localStorage.getItem('bw_name')"), null);
+}
+
+for (const motion of ['no-preference', 'reduce'] as const)
+	for (const how of ['Enter', 'the button'] as const) {
+		test(`joining with ${how}, motion ${motion}: an empty name is refused, a typed one joins`, { skip }, async () => {
+			const g = lobby();
+			const { page, context } = await openGame(g, 'p1', 390, 664, motion);
+			page.setDefaultTimeout(5000);
+			const press = () => how === 'Enter'
+				? page.getByPlaceholder('your name').press('Enter')
+				: page.getByRole('button', { name: 'JOIN THE WAR' }).click();
+			await page.getByPlaceholder('your name').waitFor({ timeout: 5000 });
+			await refusesEmptyName(page, press, motion !== 'reduce');
+			await page.waitForTimeout(1200); // the page asks for news every second; that must not wipe the reason
+			assert.equal(await page.getByRole('alert').count(), 1);
+			assert.equal(g.players.length, 1, 'nobody has joined yet');
+
+			await page.getByPlaceholder('your name').fill('Bob');
+			await press();
+			await page.getByText('Bob (you)').waitFor({ timeout: 5000 });
+			assert.deepEqual(g.players.map((p) => p.name), ['P0', 'Bob']);
+			assert.equal(page.url(), `${url}g/board`);
+			await context.close();
+		});
+
+		test(`the welcome box with ${how}, motion ${motion}: an empty name is refused, a typed one is kept`, { skip }, async () => {
+			const context = await browser.newContext({ viewport: { width: 390, height: 664 }, reducedMotion: motion });
+			const page = await context.newPage();
+			page.setDefaultTimeout(5000);
+			await page.route(/fonts\.g/, (r: any) => r.abort());
+			await page.goto(url);
+			const box = page.getByPlaceholder('your name');
+			const press = () => how === 'Enter' ? box.press('Enter') : page.getByRole('button', { name: 'LET\'S GO' }).click();
+			await box.waitFor({ timeout: 5000 });
+			await refusesEmptyName(page, press, motion !== 'reduce');
+
+			await box.fill('Bob');
+			await press();
+			await box.waitFor({ state: 'hidden', timeout: 5000 });
+			assert.equal(await page.evaluate("localStorage.getItem('bw_name')"), 'Bob');
+			await context.close();
+		});
+	}
