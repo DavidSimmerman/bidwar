@@ -1,6 +1,7 @@
 // Run: node --test src/lib/board.test.ts
 // Opens the real game page in a real browser and measures the draft board, because the way
 // this breaks (a sheet taller than the screen) only shows up once something lays it out.
+// Also checks what a finished game's link shows, and that sharing a link always says how it went.
 //
 // No database: the db module is swapped for one in-memory game. The browser is not one of
 // this repo's dependencies, so the test skips, saying so, on a machine that hasn't got one.
@@ -12,7 +13,7 @@ import { homedir } from 'node:os';
 import { join as path } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer, type ViteDevServer } from 'vite';
-import { createGame, join, type GameState } from './engine.ts';
+import { act, createGame, join, type GameState } from './engine.ts';
 
 const PLAYWRIGHT = process.env.PLAYWRIGHT ?? path(homedir(), 'kit/node_modules/playwright/index.mjs');
 const skip = existsSync(PLAYWRIGHT) ? false : `no browser to measure with: ${PLAYWRIGHT} is missing`;
@@ -69,13 +70,19 @@ after(async () => {
 	await server?.close();
 });
 
-async function openBoard(players: number, spots: number, width: number, height: number, reducedMotion = 'reduce') {
-	store.boardGame = game(players, spots);
+async function openGame(g: GameState, pid: string, width = 390, height = 664, reducedMotion = 'reduce', setup = '') {
+	store.boardGame = g;
 	const context = await browser.newContext({ viewport: { width, height }, reducedMotion });
-	await context.addCookies([{ name: 'bw_pid', value: 'p0', url }]);
+	await context.addCookies([{ name: 'bw_pid', value: pid, url }]);
 	const page = await context.newPage();
 	await page.route(/fonts\.g/, (r: any) => r.abort());
+	if (setup) await page.addInitScript(setup);
 	await page.goto(`${url}g/board`);
+	return { page, context };
+}
+
+async function openBoard(players: number, spots: number, width: number, height: number, reducedMotion = 'reduce') {
+	const { page, context } = await openGame(game(players, spots), 'p0', width, height, reducedMotion);
 	await page.getByRole('button', { name: 'DRAFT BOARD' }).click();
 	const title = page.getByText('DRAFT BOARD', { exact: true });
 	await title.waitFor();
@@ -120,4 +127,138 @@ test('draft board slams in, and holds still under reduced motion', { skip }, asy
 		assert.equal(name !== 'none', moves, `${motion}: animation is ${name}`);
 		await close();
 	}
+});
+
+/** The same game with its last pick made. */
+function finished(g = game(2, 5)) {
+	act(g, 'p0', { type: 'raise', amount: 1 }, 0);
+	assert.equal(g.status, 'over');
+	return g;
+}
+
+test('a finished game shows its squads to anyone with the link', { skip }, async () => {
+	for (const [pid, you, next] of [['stranger', 0, 'START YOUR OWN'], ['p0', 1, 'NEW GAME']] as const) {
+		const { page, context } = await openGame(finished(), pid);
+		await page.getByText('THE DRAFT IS DONE').waitFor({ timeout: 5000 });
+		assert.equal(await page.locator('ol li').count(), 10, `${pid} sees every pick`);
+		assert.equal(await page.getByText('(you)').count(), you, `${pid}: "(you)"`);
+		assert.equal(await page.getByRole('link', { name: next }).getAttribute('href'), '/');
+		assert.equal(await page.getByText('coming next').count(), 0, 'promises nothing that does not exist');
+		await context.close();
+	}
+});
+
+test('a stranger to a running game hears that it already started', { skip }, async () => {
+	const { page, context } = await openGame(game(2, 5), 'stranger');
+	await page.getByText('This game already started').waitFor({ timeout: 5000 });
+	assert.equal(await page.getByRole('link', { name: 'START YOUR OWN' }).count(), 1);
+	await context.close();
+});
+
+// What the browser offers: a share sheet that ends in `share`, a clipboard that ends in `copy`.
+const browserThat = (share: 'works' | 'open' | 'closed' | 'broken' | 'missing', copy: 'works' | 'refused') => `
+	window.shared = []; window.copied = [];
+	const fail = (name) => Promise.reject(new DOMException('no', name));
+	let open = false; // like a real one, a single share sheet at a time
+	Object.defineProperty(navigator, 'share', { value: ${share === 'missing' ? 'undefined' : `async (d) => {
+		if (open) return fail('InvalidStateError');
+		shared.push(d.url);
+		${share === 'closed' ? "return fail('AbortError');" : share === 'broken' ? "return fail('NotAllowedError');" : ''}
+		${share === 'open' ? 'open = true; await new Promise((done) => (window.finishShare = done)); open = false;' : ''}
+	}`} });
+	Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (t) => {
+		${copy === 'refused' ? "await new Promise((r) => setTimeout(r, 50)); if (!window.allowed) return fail('NotAllowedError');" : ''}
+		copied.push(t);
+	} } });`;
+
+for (const [share, copy, says] of [
+	['works', 'works', null],
+	['closed', 'works', null],
+	['broken', 'works', 'LINK COPIED'],
+	['missing', 'works', 'LINK COPIED'],
+	['missing', 'refused', 'Couldn’t copy']
+] as const)
+	test(`SHARE SQUADS: share sheet ${share}, copying ${copy}`, { skip }, async () => {
+		const { page, context } = await openGame(finished(), 'stranger', 390, 664, 'reduce', browserThat(share, copy));
+		await page.getByRole('button', { name: 'SHARE SQUADS' }).click({ timeout: 5000 });
+		if (says) await page.getByText(says).waitFor({ timeout: 5000 });
+		else await page.waitForTimeout(200); // long enough for a wrong message to turn up
+		const link = `${url}g/board`;
+		const did = await page.evaluate('({ shared, copied })');
+		assert.deepEqual(did.shared, share === 'missing' ? [] : [link]);
+		assert.deepEqual(did.copied, says === 'LINK COPIED' ? [link] : []);
+		assert.equal(await page.getByRole('alert').count(), copy === 'refused' ? 1 : 0);
+		// refused, the link itself has to be there to take by hand
+		assert.equal(await page.getByText(link).count(), copy === 'refused' ? 1 : 0);
+		await context.close();
+	});
+
+for (const copy of ['works', 'refused'] as const)
+	test(`SHARE SQUADS: a second tap while the share sheet is open does nothing, copying ${copy}`, { skip }, async () => {
+		const { page, context } = await openGame(finished(), 'stranger', 390, 664, 'reduce', browserThat('open', copy));
+		const button = page.getByRole('button', { name: 'SHARE SQUADS' });
+		await button.dblclick({ timeout: 5000 });
+		await page.waitForTimeout(200); // long enough for a wrong message to turn up
+		assert.equal(await button.count(), 1, 'the button still says SHARE SQUADS');
+		await page.evaluate('finishShare()');
+		await page.waitForTimeout(200);
+		assert.deepEqual(await page.evaluate('({ shared, copied })'), { shared: [`${url}g/board`], copied: [] });
+		assert.equal(await page.getByRole('alert').count(), 0);
+		await button.click(); // and once the sheet is closed it can be shared again
+		assert.equal(await page.evaluate('shared.length'), 2);
+		await context.close();
+	});
+
+for (const [players, pid] of [[2, 'p0'], [2, 'stranger'], [4, 'stranger']] as const)
+	test(`the last SOLD popup leaves the final buttons clear: ${players} players, ${pid}`, { skip }, async () => {
+		const g = game(players, 5);
+		const { page, context } = await openGame(g, pid);
+		await page.getByText(pid === 'p0' ? 'YOUR MOVE' : 'This game already started').waitFor({ timeout: 5000 });
+		finished(g);
+		const share = page.getByRole('button', { name: 'SHARE SQUADS' });
+		await share.waitFor({ timeout: 5000 });
+		await page.evaluate('scrollTo(0, document.documentElement.scrollHeight)');
+		await page.waitForTimeout(700); // the popup has landed, and has well over a second left
+		const popup = await page.getByText('SOLD', { exact: true }).locator('..').boundingBox();
+		for (const el of [share, page.getByRole('link', { name: /NEW GAME|START YOUR OWN/ })]) {
+			const b = await el.boundingBox();
+			assert.ok(popup.y + popup.height <= b.y, `popup ${JSON.stringify(popup)} covers ${JSON.stringify(b)}`);
+		}
+		await context.close();
+	});
+
+const lobby = () => createGame('board', {
+	pool: 'T', players: 3, spots: 5, rounds: 100, timerMs: null, budget: 50, mode: 'live', tie: 'toss'
+}, { id: 'p0', name: 'P0' }, ['A']);
+
+for (const [name, g] of [['SHARE SQUADS', () => finished(game(4, 5))], ['COPY INVITE LINK', lobby]] as const)
+	test(`${name}: refused again, nothing on the page moves`, { skip }, async () => {
+		const { page, context } = await openGame(g(), 'p0', 390, 664, 'reduce', browserThat('missing', 'refused'));
+		const button = page.getByRole('button', { name });
+		await button.click({ timeout: 5000 });
+		await page.getByRole('alert').waitFor({ timeout: 5000 });
+		await button.scrollIntoViewIfNeeded();
+		await button.evaluate((el: Element) => {
+			const tops = ((window as any).tops = new Set());
+			const look = () => (tops.add(el.getBoundingClientRect().top), requestAnimationFrame(look));
+			look();
+		});
+		await button.click();
+		await page.waitForTimeout(300);
+		assert.equal((await page.evaluate('[...tops]')).length, 1, 'the button stayed where it was');
+		assert.equal(await page.getByRole('alert').count(), 1);
+
+		await page.evaluate('window.allowed = true'); // a copy that works takes the message away
+		await button.click();
+		await page.getByText('COPIED').waitFor({ timeout: 5000 });
+		assert.equal(await page.getByRole('alert').count(), 0);
+		await context.close();
+	});
+
+test('COPY INVITE LINK says when copying is refused', { skip }, async () => {
+	const { page, context } = await openGame(lobby(), 'p0', 390, 664, 'reduce', browserThat('missing', 'refused'));
+	await page.getByRole('button', { name: 'COPY INVITE LINK' }).click();
+	await page.getByRole('alert').filter({ hasText: 'Couldn’t copy' }).waitFor({ timeout: 5000 });
+	assert.equal(await page.getByText(`${url}g/board`).count(), 1);
+	await context.close();
 });

@@ -139,9 +139,25 @@
 		else seal(bid.amount);
 	}
 	async function copyLink() {
-		await navigator.clipboard.writeText(location.href);
-		copied = true;
-		setTimeout(() => (copied = false), 1500);
+		try {
+			await navigator.clipboard.writeText(location.href);
+			err = ''; // not before: an old complaint blinking out and back makes the page jump
+			copied = true;
+			setTimeout(() => (copied = false), 1500);
+		} catch {
+			// refused, or no clipboard at all; the link is on the page to take by hand
+			complain('Couldn’t copy. Select the link below instead.');
+		}
+	}
+	async function shareSquads() {
+		if (!navigator.share) return copyLink();
+		try {
+			await navigator.share({ title: 'Bid War: final squads', url: location.href });
+			err = '';
+		} catch (e) {
+			// not failures: they closed the share sheet, or tapped again while it was open
+			if (!['AbortError', 'InvalidStateError'].includes((e as Error).name)) await copyLink();
+		}
 	}
 	function fmt(ms: number | null) {
 		if (ms == null) return '∞';
@@ -202,9 +218,9 @@
 				<button onclick={join} class="w-full py-4 rounded-xl active:scale-95 transition" style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic;font-size:18px">JOIN THE WAR</button>
 			</div>
 
-		{:else if !v.joined}
+		{:else if !v.joined && v.status !== 'over'}
 			<div class="flex-1 flex flex-col items-center justify-center gap-2 text-center">
-				<div style="font-style:italic;font-weight:900;font-size:24px">This game is full</div>
+				<div class="smash-in" style="font-style:italic;font-weight:900;font-size:24px">This game already started</div>
 				<a href="/" style="color:#5b8cff" class="text-sm tracking-widest">START YOUR OWN →</a>
 			</div>
 
@@ -233,16 +249,15 @@
 				{#if v.isHost && v.players.length >= 2}
 					<button onclick={startNow} class="w-full py-3 rounded-xl text-sm tracking-[0.2em] font-bold" style="background:rgba(255,255,255,.08)">START NOW ({v.players.length})</button>
 				{/if}
-				<div class="text-[11px] text-white/25 break-all">{page.url.href}</div>
+				<div class="text-[11px] {err ? 'text-white/70' : 'text-white/25'} break-all select-all">{page.url.href}</div>
 			</div>
 
 		{:else if v.status === 'over'}
-			<!-- RESULTS — no auto-winner; the crowd vote decides (that page is next) -->
+			<!-- RESULTS — for anyone with the link, not just the players. No auto-winner. -->
 			<div class="flex-1 flex flex-col py-6 gap-3">
 				<div class="text-center">
 					<div class="text-[11px] tracking-[0.4em] text-white/50">THE DRAFT IS DONE</div>
 					<div style="font-style:italic;font-weight:900;font-size:30px">FINAL SQUADS</div>
-					<div class="text-[12px] text-white/40">crowd voting to crown a winner — coming next</div>
 				</div>
 				<div class="flex-1 space-y-2 overflow-auto stagger">
 					{#each v.players as p}
@@ -263,7 +278,10 @@
 						</div>
 					{/each}
 				</div>
-				<a href="/" class="w-full py-4 rounded-xl text-center active:scale-95 transition" style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic">NEW GAME</a>
+				{@render complaint()}
+				{#if err}<div class="text-[13px] text-center text-white/70 break-all select-all">{page.url.href}</div>{/if}
+				<button onclick={shareSquads} class="press w-full py-4 rounded-xl" style="background:rgba(255,255,255,.08);font-weight:900;font-style:italic">{copied ? 'LINK COPIED ✓' : 'SHARE SQUADS'}</button>
+				<a href="/" class="w-full py-4 rounded-xl text-center active:scale-95 transition" style="background:#5b8cff;color:#0b0b12;font-weight:900;font-style:italic">{v.joined ? 'NEW GAME' : 'START YOUR OWN'}</a>
 			</div>
 
 		{:else if v.round}
@@ -387,7 +405,8 @@
 
 	<!-- win popup -->
 	{#if popup}
-		<div class="fixed inset-x-0 bottom-28 z-[60] flex justify-center px-4 pointer-events-none">
+		<!-- the last sale lands on the final screen: sit above its two buttons, not on them -->
+		<div class="fixed inset-x-0 {v?.status === 'over' ? 'bottom-40' : 'bottom-28'} z-[60] flex justify-center px-4 pointer-events-none">
 			<div class="relative" in:scale={{ start: 0.4, duration: 550, easing: elasticOut }} out:fly={{ y: 20, duration: 200 }}>
 				<div class="burst absolute inset-0 rounded-[2rem] -z-10" style="background:{popup.color};opacity:.55"></div>
 				<div class="rounded-2xl px-6 py-3 text-center shadow-2xl" style="background:#0b0b12;border:2px solid {popup.color}">
