@@ -9,6 +9,14 @@ import { games, drafts, draftVotes } from './schema.ts';
 const DEFAULT_URL = 'postgres://bidwar:bidwar@127.0.0.1:5432/bidwar';
 
 export const pool = new Pool({ connectionString: process.env.DATABASE_URL ?? DEFAULT_URL });
+
+// A database restart drops every open connection, and pg reports each one as an 'error'
+// event: on the pool if the connection was idle, on the client if a transaction had it.
+// Node exits when nobody listens. The pool replaces dropped connections by itself, and a
+// query that was cut off still rejects to its caller, so listening is all that's needed.
+pool.on('error', (e) => console.error('db connection dropped:', e.message));
+pool.on('connect', (client) => client.on('error', () => {}));
+
 export const db = drizzle(pool, { schema: { games, drafts, draftVotes } });
 
 /** Apply pending migrations, then load the built-in drafts. Idempotent; run once on boot. */

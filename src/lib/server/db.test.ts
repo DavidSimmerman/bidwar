@@ -6,6 +6,7 @@
 // before we could point it elsewhere. Hence the dynamic import below.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { Client } from 'pg';
 import { createGame, join, act, type Rules } from '../engine.ts';
 
 process.env.DATABASE_URL ??= 'postgres://bidwar:bidwar@127.0.0.1:5432/bidwar_test';
@@ -215,4 +216,71 @@ test('top sort ranks by net votes', async () => {
 test('an unknown sort falls back to popular instead of injecting SQL', async () => {
 	const rows = await listDrafts({ pid: 'x', sort: 'popular; DROP TABLE drafts' });
 	assert.ok(rows.length > 0, 'still returns the built-ins');
+});
+
+// pg reports a dropped connection as an 'error' event, and Node exits when nobody listens.
+// Don't listen for 'error' in these two: that would hide the very crash they look for.
+// Crashes are collected by hand because the runner blames the test that opened the connection.
+async function crashesDuring(fn: () => Promise<void>): Promise<string[]> {
+	const crashes: string[] = [];
+	const onCrash = (e: Error) => crashes.push(e.message);
+	process.on('uncaughtException', onCrash);
+	try {
+		await fn();
+	} finally {
+		process.off('uncaughtException', onCrash);
+	}
+	return crashes;
+}
+
+test('a connection that drops while idle is replaced, not fatal', async () => {
+	const admin = new Client({ connectionString: process.env.DATABASE_URL });
+	await admin.connect();
+	try {
+		const { rows } = await pool.query('SELECT pg_backend_pid() AS pid');
+		const crashes = await crashesDuring(async () => {
+			const removed = new Promise((r) => pool.once('remove', r)); // events.once() listens for 'error' too
+			await admin.query('SELECT pg_terminate_backend($1)', [rows[0].pid]);
+			await removed;
+		});
+		assert.deepEqual(crashes, []);
+
+		assert.ok((await listDrafts({ pid: 'nobody' })).length > 0, 'the next query reconnects');
+	} finally {
+		await admin.end();
+	}
+});
+
+test('a connection that drops in the middle of a move fails that move only', async () => {
+	const g = createGame(freshId(), RULES, { id: 'p0', name: 'P0' }, [...ITEMS]);
+	await createGameRow(g, 1);
+
+	const admin = new Client({ connectionString: process.env.DATABASE_URL });
+	await admin.connect();
+	try {
+		// Hold the row, so the move is certain to be mid-transaction when its connection goes.
+		await admin.query('BEGIN');
+		await admin.query('SELECT 1 FROM games WHERE id = $1 FOR UPDATE', [g.id]);
+		const crashes = await crashesDuring(async () => {
+			const move = assert.rejects(withGame(g.id, (s) => join(s, { id: 'p1', name: 'P1' }, 2)));
+			let killed = 0;
+			for (let i = 0; i < 100 && !killed; i++) {
+				await new Promise((r) => setTimeout(r, 20));
+				const res = await admin.query(
+					`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+					WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))`
+				);
+				killed = res.rows.length;
+			}
+			await admin.query('ROLLBACK');
+			assert.equal(killed, 1, 'the move was waiting on the row');
+			await move;
+		});
+		assert.deepEqual(crashes, []);
+
+		const after = await withGame(g.id, (s) => join(s, { id: 'p1', name: 'P1' }, 2));
+		assert.equal(after?.players.length, 2, 'the same move works on a new connection');
+	} finally {
+		await admin.end();
+	}
 });
